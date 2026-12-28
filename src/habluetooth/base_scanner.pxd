@@ -11,6 +11,8 @@ cdef object AdvertisementData
 cdef object BLEDevice
 cdef bint TYPE_CHECKING
 cdef Py_ssize_t MAX_MERGED_MANUFACTURER_IDS
+cdef Py_ssize_t MAX_MERGED_SERVICE_UUIDS
+cdef Py_ssize_t MAX_MERGED_SERVICE_DATA_UUIDS
 cdef double MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS
 
 cdef bint _same_order(dict prev, dict new)
@@ -20,6 +22,11 @@ cdef bint _is_newest_tail(dict prev, dict new)
 
 @cython.locals(merged=dict)
 cdef dict _merge_manufacturer_data(dict prev, dict new)
+
+cdef void _drop_newest_extra_keys(dict merged, object sent, Py_ssize_t limit)
+
+@cython.locals(merged=dict, added=bint)
+cdef list _merge_service_uuids(list prev, list new)
 
 cdef class _SeenKeys:
 

@@ -33,6 +33,8 @@ from habluetooth.const import (
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     MAX_MERGED_MANUFACTURER_IDS,
+    MAX_MERGED_SERVICE_DATA_UUIDS,
+    MAX_MERGED_SERVICE_UUIDS,
     MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
@@ -2098,3 +2100,183 @@ async def test_expired_and_cleared_devices_drop_fresh_data() -> None:
             scanner._async_expire_devices()
         assert _ROTATING_ADDRESS not in scanner._previous_service_info
         assert _ROTATING_ADDRESS not in scanner._fresh_advertisement_data
+
+
+# Far above the service key caps.
+_SERVICE_KEY_BURST = 256
+_STABLE_SERVICE_UUID = _uuid16(0xFFF0)
+
+
+def _feed_rotating_service_keys(scanner: FakeScanner, start: int, count: int) -> None:
+    """Inject parsed advertisements that each carry one new service key."""
+    for index in range(start, start + count):
+        uuid = _uuid16(0x1000 + index)
+        scanner.inject_advertisement(
+            _ROTATING_DEVICE,
+            generate_advertisement_data(
+                local_name="TP357",
+                service_uuids=[_STABLE_SERVICE_UUID, uuid],
+                service_data={
+                    _STABLE_SERVICE_UUID: b"\x01",
+                    uuid: bytes((index & 0xFF,)),
+                },
+                manufacturer_data={index + 1: b"\x03"},
+                rssi=-60,
+            ),
+        )
+
+
+def _assert_service_keys_capped(
+    uuids: set[str] | list[str], data: dict[str, bytes]
+) -> None:
+    assert len(uuids) <= MAX_MERGED_SERVICE_UUIDS
+    assert len(data) <= MAX_MERGED_SERVICE_DATA_UUIDS
+    assert _STABLE_SERVICE_UUID in uuids
+    assert data[_STABLE_SERVICE_UUID] == b"\x01"
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_parsed_service_keys_merge_is_capped() -> None:
+    """Merged service keys of parsed advertisements stay capped through discovery."""
+    manager = get_manager()
+    dispatched: list[tuple[int, int]] = []
+
+    def _discover(service_info: Any) -> None:
+        dispatched.append(
+            (len(service_info.service_uuids), len(service_info.service_data))
+        )
+
+    with (
+        _registered_scanner() as scanner,
+        patch.object(manager, "_subclass_discover_info", _discover),
+    ):
+        _feed_rotating_service_keys(scanner, 0, _SERVICE_KEY_BURST)
+        first = scanner._previous_service_info[_ROTATING_ADDRESS]
+        assert first.raw is None
+        _feed_rotating_service_keys(scanner, _SERVICE_KEY_BURST, _SERVICE_KEY_BURST)
+        info = scanner._previous_service_info[_ROTATING_ADDRESS]
+        assert len(info.service_uuids) == len(first.service_uuids)
+        assert len(info.service_data) == len(first.service_data)
+        _assert_service_keys_capped(info.service_uuids, info.service_data)
+        # The latest advertisement's keys are always kept.
+        latest = _uuid16(0x1000 + 2 * _SERVICE_KEY_BURST - 1)
+        assert latest in info.service_uuids
+        assert latest in info.service_data
+        assert len(info.manufacturer_data) <= MAX_MERGED_MANUFACTURER_IDS
+        history = manager._all_history[_ROTATING_ADDRESS]
+        _assert_service_keys_capped(history.service_uuids, history.service_data)
+        assert dispatched
+        assert max(size for size, _ in dispatched) <= MAX_MERGED_SERVICE_UUIDS
+        assert max(size for _, size in dispatched) <= MAX_MERGED_SERVICE_DATA_UUIDS
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_service_keys_of_a_packet_above_the_cap_are_kept() -> None:
+    """A packet with more service keys than the cap replaces the merged keys."""
+    packet_uuids = [
+        _uuid16(0x1000 + index) for index in range(MAX_MERGED_SERVICE_UUIDS + 1)
+    ]
+    with _registered_scanner() as scanner:
+        for packet in ([_STABLE_SERVICE_UUID], packet_uuids):
+            scanner.inject_advertisement(
+                _ROTATING_DEVICE,
+                generate_advertisement_data(
+                    service_uuids=packet, service_data=dict.fromkeys(packet, b"\x01")
+                ),
+            )
+        uuids, data, _ = _merged_keys(scanner)
+        assert uuids == set(packet_uuids)
+        assert data == set(packet_uuids)
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_parsed_service_keys_stay_capped_across_expiry_and_rotation() -> None:
+    """A device that keeps advertising stays tracked with capped service keys."""
+    with _registered_scanner() as scanner:
+        _feed_rotating_service_keys(scanner, 0, 2 * _SERVICE_KEY_BURST)
+        assert scanner._previous_service_info[_ROTATING_ADDRESS].raw is None
+        scanner._async_expire_devices()
+        assert _ROTATING_ADDRESS in scanner._previous_service_info
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._previous_service_info
+        uuids, data, manufacturer_ids = _merged_keys(scanner)
+        stored = scanner._previous_service_info[_ROTATING_ADDRESS]
+        _assert_service_keys_capped(uuids, stored.service_data)
+        assert len(data) <= MAX_MERGED_SERVICE_DATA_UUIDS
+        assert len(manufacturer_ids) <= MAX_MERGED_MANUFACTURER_IDS
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_raw_service_keys_merge_is_capped_between_rotations() -> None:
+    """Raw advertisements cannot grow merged service keys before a rotation."""
+    with _registered_scanner() as scanner:
+        for index in range(_SERVICE_KEY_BURST):
+            raw = _raw_packet((0xFFF0, 0x1000 + index), {0x2000 + index: b"\x01"})
+            scanner._async_on_raw_advertisement(
+                _ROTATING_ADDRESS, -60, raw, {}, monotonic_time_coarse()
+            )
+            if index == 1:
+                # Start tracking the keys seen since the last rotation.
+                _rotate(scanner)
+        uuids, data, _ = _merged_keys(scanner)
+        assert len(uuids) <= MAX_MERGED_SERVICE_UUIDS
+        assert len(data) <= MAX_MERGED_SERVICE_DATA_UUIDS
+        assert _STABLE_SERVICE_UUID in uuids
+        seen = scanner._fresh_advertisement_data[_ROTATING_ADDRESS]
+        assert len(seen.service_uuids) <= MAX_MERGED_SERVICE_UUIDS
+        assert len(seen.service_data) <= MAX_MERGED_SERVICE_DATA_UUIDS
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_service_uuids_merge_keeps_object_when_nothing_is_added() -> None:
+    """A packet whose service UUIDs are already merged keeps the stored list."""
+    with _registered_scanner() as scanner:
+        for uuids in ([_STABLE_SERVICE_UUID], [_uuid16(0x1234)]):
+            scanner.inject_advertisement(
+                _ROTATING_DEVICE, generate_advertisement_data(service_uuids=uuids)
+            )
+        merged = scanner._previous_service_info[_ROTATING_ADDRESS].service_uuids
+        assert merged == [_STABLE_SERVICE_UUID, _uuid16(0x1234)]
+        scanner.inject_advertisement(
+            _ROTATING_DEVICE,
+            generate_advertisement_data(service_uuids=[_STABLE_SERVICE_UUID]),
+        )
+        stored = scanner._previous_service_info[_ROTATING_ADDRESS]
+        assert stored.service_uuids is merged
+
+
+@pytest.mark.parametrize("saved_raw", [None, b"\x02\x01\x06"])
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_restored_service_keys_are_capped(saved_raw: bytes | None) -> None:
+    """Discovery history saved before the service key caps is trimmed on restore."""
+    extra_uuids = [_uuid16(0x1000 + index) for index in range(_SERVICE_KEY_BURST)]
+    history = DiscoveredDeviceAdvertisementData(
+        connectable=False,
+        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+        discovered_device_advertisement_datas={
+            _ROTATING_ADDRESS: (
+                _ROTATING_DEVICE,
+                generate_advertisement_data(
+                    local_name="TP357",
+                    service_uuids=[_STABLE_SERVICE_UUID, *extra_uuids],
+                    service_data={_STABLE_SERVICE_UUID: b"\x01"}
+                    | dict.fromkeys(extra_uuids, b"\x02"),
+                    manufacturer_data=dict.fromkeys(range(40), b"\x01"),
+                ),
+            )
+        },
+        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
+        discovered_device_raw={_ROTATING_ADDRESS: saved_raw},
+    )
+    with _registered_scanner() as scanner:
+        scanner.restore_discovered_devices(history)
+        info = scanner._previous_service_info[_ROTATING_ADDRESS]
+        _assert_service_keys_capped(info.service_uuids, info.service_data)
+        assert len(info.manufacturer_data) <= MAX_MERGED_MANUFACTURER_IDS
+        assert info.raw is None

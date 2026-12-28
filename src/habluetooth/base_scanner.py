@@ -19,6 +19,8 @@ from .const import (
     CALLBACK_TYPE,
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     MAX_MERGED_MANUFACTURER_IDS,
+    MAX_MERGED_SERVICE_DATA_UUIDS,
+    MAX_MERGED_SERVICE_UUIDS,
     MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
@@ -33,7 +35,7 @@ from .models import (
 from .storage import DiscoveredDeviceAdvertisementData
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    from collections.abc import Container, Generator, Iterable
 
     from bleak.backends.scanner import AdvertisementData
 
@@ -112,6 +114,42 @@ def _merge_manufacturer_data(
             break
         del merged[oldest]
     return merged
+
+
+def _drop_newest_extra_keys(
+    merged: dict[_str, Any], sent: Container[_str], limit: _int
+) -> None:
+    """Drop the newest merged keys the packet did not send, down to ``limit``."""
+    for key in list(merged)[::-1]:
+        if len(merged) <= limit:
+            return
+        if key not in sent:
+            del merged[key]
+
+
+def _merge_service_uuids(prev: list[_str], new: list[_str]) -> list[_str]:
+    """
+    Merge like BlueZ does, but keep at most ``MAX_MERGED_SERVICE_UUIDS``.
+
+    UUIDs stay in the order first seen. Past the limit, the newest UUIDs the
+    packet did not send are dropped, so a device's established UUIDs stay
+    while a source that sends a new UUID in every packet only churns one
+    slot. Service data is capped the same way.
+
+    Returns ``prev`` itself when the packet adds nothing, so an unchanged
+    device keeps the same object.
+    """
+    merged = dict.fromkeys(prev)
+    added = False
+    for uuid in new:
+        if uuid not in merged:
+            merged[uuid] = None
+            added = True
+    if not added:
+        return prev
+    if len(merged) > MAX_MERGED_SERVICE_UUIDS:
+        _drop_newest_extra_keys(merged, new, MAX_MERGED_SERVICE_UUIDS)
+    return list(merged)
 
 
 class _SeenKeys:
@@ -545,17 +583,24 @@ class BaseHaScanner:
         for address, (device, saved_adv) in saved.items():
             adv = saved_adv
             raw = raw_history.get(address)
+            # History saved before the caps: keep the last company IDs and the
+            # first service keys, as the merge does, and parse the next packet
+            # even if its raw bytes repeat, since its keys may have been dropped.
+            trimmed: dict[str, Any] = {}
             if len(adv.manufacturer_data) > MAX_MERGED_MANUFACTURER_IDS:
-                # History saved before the cap: keep the last company IDs, and
-                # parse the next packet even if its raw bytes repeat, since
-                # its company ID may be one that was dropped.
-                adv = adv._replace(
-                    manufacturer_data=dict(
-                        list(adv.manufacturer_data.items())[
-                            -MAX_MERGED_MANUFACTURER_IDS:
-                        ]
-                    )
+                trimmed["manufacturer_data"] = dict(
+                    list(adv.manufacturer_data.items())[-MAX_MERGED_MANUFACTURER_IDS:]
                 )
+            if len(adv.service_uuids) > MAX_MERGED_SERVICE_UUIDS:
+                trimmed["service_uuids"] = list(
+                    adv.service_uuids[:MAX_MERGED_SERVICE_UUIDS]
+                )
+            if len(adv.service_data) > MAX_MERGED_SERVICE_DATA_UUIDS:
+                trimmed["service_data"] = dict(
+                    list(adv.service_data.items())[:MAX_MERGED_SERVICE_DATA_UUIDS]
+                )
+            if trimmed:
+                adv = adv._replace(**trimmed)
                 raw = None
             elif raw is not None:
                 # The rotation relies on a record holding its last packet's
@@ -816,7 +861,9 @@ class BaseHaScanner:
                 and service_uuids is not prev_info.service_uuids
                 and service_uuids != prev_info.service_uuids
             ):
-                info.service_uuids = list({*service_uuids, *prev_info.service_uuids})
+                info.service_uuids = _merge_service_uuids(
+                    prev_info.service_uuids, service_uuids
+                )
             elif not has_service_uuids:
                 info.service_uuids = prev_info.service_uuids
             else:
@@ -832,6 +879,12 @@ class BaseHaScanner:
                             **prev_info.service_data,
                             **service_data,
                         }
+                        if len(info.service_data) > MAX_MERGED_SERVICE_DATA_UUIDS:
+                            _drop_newest_extra_keys(
+                                info.service_data,
+                                service_data,
+                                MAX_MERGED_SERVICE_DATA_UUIDS,
+                            )
                         break
                 else:
                     info.service_data = prev_info.service_data
@@ -871,8 +924,12 @@ class BaseHaScanner:
                         parsed = parse_advertisement_data_bytes(prev_raw)
                         seen.add(parsed[1], parsed[2], parsed[3])
                 seen.add(service_uuids, service_data, manufacturer_data)
+                # Keys the merge caps evicted no longer need tracking.
+                if len(seen.service_uuids) > MAX_MERGED_SERVICE_UUIDS:
+                    seen.service_uuids.intersection_update(info.service_uuids)
+                if len(seen.service_data) > MAX_MERGED_SERVICE_DATA_UUIDS:
+                    seen.service_data.intersection_update(info.service_data)
                 if len(seen.manufacturer_data) > MAX_MERGED_MANUFACTURER_IDS:
-                    # IDs the merge cap evicted no longer need tracking.
                     seen.manufacturer_data.intersection_update(info.manufacturer_data)
 
         info.address = address

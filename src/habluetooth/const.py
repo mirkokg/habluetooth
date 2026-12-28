@@ -105,6 +105,11 @@ SCANNER_WATCHDOG_INTERVAL: Final = timedelta(seconds=30)
 # recently seen is dropped first.
 MAX_MERGED_MANUFACTURER_IDS: Final = 16
 
+# Most service UUIDs and service data UUIDs kept in a device's merged data;
+# the keys of the latest advertisement are always kept.
+MAX_MERGED_SERVICE_UUIDS: Final = 32
+MAX_MERGED_SERVICE_DATA_UUIDS: Final = 32
+
 # See BaseHaScanner._async_rotate_merged_advertisement_data.
 MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS: Final = 1800
 
